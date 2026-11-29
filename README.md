@@ -81,9 +81,11 @@ music-dl.exe web --no-browser
 
 `--no-browser` 是不自动弹浏览器。默认监听 `http://localhost:8080/music`，浏览器能打开搜索页就说明好了。要常驻可以放 Docker，或者注册成系统服务开机自启。
 
-本仓库自带的做法是 `watchdog.ps1` + Windows 计划任务（任务名 `XiaoAiChatWatchdog`，每分钟巡检一次）：两个进程都在它的托管范围内，music-dl 掉了会重新拉起，主程序掉了也会。夜间 23:00–07:00 主动停掉主程序，避免半夜自己续播。
+本仓库自带的做法是 `watchdog.ps1` + Windows 计划任务（任务名 `XiaoAiChatWatchdog`，每 5 分钟巡检一次）：两个进程都在它的托管范围内，music-dl 掉了会重新拉起，主程序掉了也会。夜间 23:00–07:00 主动停掉主程序，避免半夜自己续播。
 
-任务的入口是 `run_watchdog.py`，由 `pythonw.exe` 执行，而不是直接跑 `powershell.exe`。原因：计划任务的主体是 `Interactive`，控制台子系统程序（`powershell.exe`）即使加了 `-WindowStyle Hidden`，Windows 也会先为它创建一个控制台宿主再隐藏，桌面上表现就是每分钟闪一个黑框。`pythonw.exe` 是 GUI 子系统程序，本身不分配控制台；它再用 `CREATE_NO_WINDOW`（`0x08000000`）拉起 `watchdog.ps1`，两层叠加后窗口彻底消失。
+巡检间隔是 5 分钟，意味着单个进程崩溃后最长约 5 分钟才会被拉起，这段时间内点歌不会有响应。如果更在意恢复速度，把任务触发器改回 `PT1M` 即可，代价是巡检频次变高。
+
+任务的入口是 `run_watchdog.py`，由 `pythonw.exe` 执行，而不是直接跑 `powershell.exe`。原因：计划任务的主体是 `Interactive`，控制台子系统程序（`powershell.exe`）即使加了 `-WindowStyle Hidden`，Windows 也会先为它创建一个控制台宿主再隐藏，桌面上表现为每轮巡检闪一个黑框。`pythonw.exe` 是 GUI 子系统程序，本身不分配控制台；它再用 `CREATE_NO_WINDOW`（`0x08000000`）拉起 `watchdog.ps1`，两层叠加后窗口彻底消失。
 
 重新注册任务时用：
 

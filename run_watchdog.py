@@ -9,7 +9,7 @@ The scheduled task used to run powershell.exe directly:
 -WindowStyle Hidden only hides the window *after* Windows has created a
 console host for the process. Because the task principal is Interactive,
 that console host appears on the user's desktop, so a black box flashed
-once per minute.
+on every scheduled run (the task runs every 5 minutes).
 
 Fix: Task Scheduler now runs this file with pythonw.exe.
 

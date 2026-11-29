@@ -1,5 +1,5 @@
 ﻿# XiaoAi Chat watchdog v2
-# Scheduled every 1 minute by Windows Task Scheduler (task name: XiaoAiChatWatchdog).
+# Scheduled every 5 minutes by Windows Task Scheduler (task name: XiaoAiChatWatchdog).
 # Supervises two processes:
 #   - go-music-dl (music search backend, port 8080)
 #   - main.py     (Xiao Ai bridge, notify server on port 8787)
