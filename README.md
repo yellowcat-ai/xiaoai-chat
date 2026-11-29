@@ -83,6 +83,20 @@ music-dl.exe web --no-browser
 
 本仓库自带的做法是 `watchdog.ps1` + Windows 计划任务（任务名 `XiaoAiChatWatchdog`，每分钟巡检一次）：两个进程都在它的托管范围内，music-dl 掉了会重新拉起，主程序掉了也会。夜间 23:00–07:00 主动停掉主程序，避免半夜自己续播。
 
+任务的入口是 `run_watchdog.py`，由 `pythonw.exe` 执行，而不是直接跑 `powershell.exe`。原因：计划任务的主体是 `Interactive`，控制台子系统程序（`powershell.exe`）即使加了 `-WindowStyle Hidden`，Windows 也会先为它创建一个控制台宿主再隐藏，桌面上表现就是每分钟闪一个黑框。`pythonw.exe` 是 GUI 子系统程序，本身不分配控制台；它再用 `CREATE_NO_WINDOW`（`0x08000000`）拉起 `watchdog.ps1`，两层叠加后窗口彻底消失。
+
+重新注册任务时用：
+
+```powershell
+$pyw = "$env:LOCALAPPDATA\Programs\Python\Python312\pythonw.exe"
+$act = New-ScheduledTaskAction -Execute $pyw `
+    -Argument '"D:\workspace-wuyc\xiaoai-chat\run_watchdog.py"' `
+    -WorkingDirectory 'D:\workspace-wuyc\xiaoai-chat'
+Set-ScheduledTask -TaskName 'XiaoAiChatWatchdog' -Action $act
+```
+
+`run_watchdog.py` 只在异常路径写 `watchdog-launch.log`（正常巡检不产生噪音），正常巡检结果仍写入 `watchdog.log`。
+
 ### 2. 接口约定
 
 本项目只用到它的三个接口，都是纯 HTTP：
