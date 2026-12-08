@@ -52,15 +52,61 @@ async def wait_fetch(name: str, timeout: float = 3.0, tick: float = 0.05) -> flo
     return None
 
 
-def _get_local_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+# 代理软件（Clash Meta Tunnel / Surge 等）TUN 模式会插入的虚拟网段，
+# 只有本机能访问，音箱连不上
+_FAKE_NETS = ("198.18.", "198.19.")
+
+
+def _is_fake(ip: str) -> bool:
+    return ip.startswith(_FAKE_NETS)
+
+
+def _is_private(ip: str) -> bool:
+    if ip.startswith(("192.168.", "10.")):
+        return True
+    if ip.startswith("172."):
+        try:
+            return 16 <= int(ip.split(".")[1]) <= 31
+        except (IndexError, ValueError):
+            return False
+    return False
+
+
+def get_lan_ip() -> str:
+    """返回音箱能访问到的本机局域网 IP
+
+    TUN 模式代理会抢占默认路由并插入 198.18.0.0/15 假地址，
+    单纯 UDP connect 探测只会拿到 198.18.0.1 —— 音箱在 192.168.x.x
+    网段，回连这个地址必然失败，表现为推送接口返回 True 但完全没声音。
+    因此显式排除伪造网段，优先标准私网地址。
+    .env 里设 LAN_IP 可强制指定，彻底绕开探测。
+    """
+    forced = os.getenv("LAN_IP", "").strip()
+    if forced:
+        return forced
+
+    cands: list[str] = []
     try:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
+        cands.extend(socket.gethostbyname_ex(socket.gethostname())[2])
     except Exception:
-        return "127.0.0.1"
-    finally:
-        s.close()
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("223.5.5.5", 80))
+            cands.append(s.getsockname()[0])
+        finally:
+            s.close()
+    except Exception:
+        pass
+
+    for ip in cands:
+        if _is_private(ip) and not _is_fake(ip):
+            return ip
+    for ip in cands:
+        if not _is_fake(ip) and not ip.startswith(("127.", "0.", "169.254.")):
+            return ip
+    return "127.0.0.1"
 
 
 class _QuietHandler(SimpleHTTPRequestHandler):
@@ -89,7 +135,7 @@ def _start_server():
 
     server = ThreadingHTTPServer(("0.0.0.0", 0), _QuietHandler)
     _server_port = server.server_address[1]
-    _server_ip = _get_local_ip()
+    _server_ip = get_lan_ip()
 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

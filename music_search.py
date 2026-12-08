@@ -3,7 +3,6 @@ import asyncio
 import json
 import logging
 import re
-import socket
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
 
@@ -12,22 +11,12 @@ from time import monotonic
 import aiohttp
 
 from segmented_push import mp3_bitrate_head, mp3_duration_head
+from tts_engine import get_lan_ip
 
 logger = logging.getLogger(__name__)
 
 
-def _get_local_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("8.8.8.8", 80))
-        return s.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
-    finally:
-        s.close()
-
-
-_local_ip = _get_local_ip()
+_local_ip = get_lan_ip()
 MUSIC_DL_BASE = f"http://{_local_ip}:8080/music"
 MUSIC_DL_LOCAL = "http://localhost:8080/music"
 
