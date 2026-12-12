@@ -19,6 +19,12 @@ $MusicPort   = 8080
 $MusicDl     = 'D:\workspace-wuyc\go-music-dl\music-dl.exe'
 $MusicDlDir  = Split-Path -Parent $MusicDl
 
+# Consecutive-failure brake. 2026-12-12: 151 blind restarts deleted the only
+# .mi.token (miservice removes it on every failed login), which forced an OTP
+# loop and hammered the account. After this many consecutive failures the
+# watchdog stops restarting and only logs, waiting for a human.
+$MaxConsecutiveFail = 3
+
 # Nightly quiet window 23:00-07:00: keep main.py stopped so the speaker never
 # resumes playback on its own while everyone sleeps.
 $now   = Get-Date
@@ -33,6 +39,46 @@ $ErrorActionPreference = 'SilentlyContinue'
 function Write-WdLog([string]$Message) {
     $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
     Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
+}
+
+function Get-WdState {
+    $state = @{ last999kill = $null; failCount = 0; lastFailAt = '' }
+    if (-not (Test-Path -LiteralPath $StatePath)) { return $state }
+    $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8
+    if ($raw -match 'last999kill=(\d+)') { $state.last999kill = [int64]$Matches[1] }
+    if ($raw -match 'failCount=(\d+)') { $state.failCount = [int]$Matches[1] }
+    if ($raw -match 'lastFailAt=([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2})') {
+        $state.lastFailAt = $Matches[1]
+    }
+    return $state
+}
+
+function Save-WdState($state) {
+    $lines = @()
+    if ($state.last999kill) { $lines += ('last999kill={0}' -f $state.last999kill) }
+    $lines += ('failCount={0}' -f $state.failCount)
+    if ($state.lastFailAt) { $lines += ('lastFailAt={0}' -f $state.lastFailAt) }
+    Set-Content -LiteralPath $StatePath -Value $lines -Encoding UTF8
+}
+
+function Add-WdFailure([string]$Reason) {
+    $state = Get-WdState
+    $state.failCount = $state.failCount + 1
+    $state.lastFailAt = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+    Save-WdState $state
+    Write-WdLog ('FAIL {0}/{1}: {2}' -f $state.failCount, $MaxConsecutiveFail, $Reason)
+    if ($state.failCount -ge $MaxConsecutiveFail) {
+        Write-WdLog ('GIVE UP: {0} consecutive failures, auto-restart paused. Fix the cause, then delete {1} to re-enable.' -f $state.failCount, $StatePath)
+    }
+}
+
+function Clear-WdFailure {
+    $state = Get-WdState
+    if ($state.failCount -eq 0 -and -not $state.lastFailAt) { return }
+    $state.failCount = 0
+    $state.lastFailAt = ''
+    Save-WdState $state
+    Write-WdLog 'failure counter reset'
 }
 
 function Test-PortListen([int]$Port) {
@@ -55,11 +101,13 @@ function Clear-ProxyEnv {
     # The host session may inject HTTPS_PROXY and https_proxy at the same time,
     # which makes Start-Process throw (duplicate dictionary key). Clear the
     # lowercase aliases, and NO_PROXY (its [::1] entry breaks httpx).
-    foreach ($n in @('http_proxy', 'https_proxy', 'all_proxy')) {
+    foreach ($n in @('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')) {
         try { [System.Environment]::SetEnvironmentVariable($n, $null) } catch { }
     }
+    # Xiaomi endpoints must go direct; forcing NO_PROXY='*' also overrides the
+    # registry proxy that urllib would otherwise pick up (SystemProxy=on).
     foreach ($n in @('NO_PROXY', 'no_proxy')) {
-        try { [System.Environment]::SetEnvironmentVariable($n, $null) } catch { }
+        try { [System.Environment]::SetEnvironmentVariable($n, '*') } catch { }
     }
 }
 
@@ -139,11 +187,23 @@ function Start-Main {
         if (Test-PortListen $NotifyPort) { break }
     }
     $started = @(Get-MainProcs)
-    if ($started.Count -gt 0 -or (Test-PortListen $NotifyPort)) {
-        $ids = ($started | ForEach-Object { $_.ProcessId }) -join ','
-        Write-WdLog ("main.py DOWN -> restarted, pid={0}, notify={1}, stdout={2}" -f $ids, (Test-PortListen $NotifyPort), $outLog)
+    $notifyUp = Test-PortListen $NotifyPort
+    $ids = ($started | ForEach-Object { $_.ProcessId }) -join ','
+
+    # Success is measured by the port, not by the process list. A main.py that
+    # is alive but never serves 8787 (stuck on login/OTP) is the failure mode
+    # that hid behind "DOWN -> restarted" for a whole day.
+    if ($notifyUp) {
+        Write-WdLog ('main.py DOWN -> restarted, pid={0}, notify=True, stdout={1}' -f $ids, $outLog)
+        Clear-WdFailure
+    } elseif ($started.Count -gt 0) {
+        $msg = 'main.py started but notify port {0} not listening, pid={1}, stdout={2}' -f $NotifyPort, $ids, $outLog
+        Write-WdLog ('ERROR ' + $msg)
+        Add-WdFailure $msg
     } else {
-        Write-WdLog ("ERROR main.py restart failed, see {0}" -f $outLog)
+        $msg = 'main.py failed to start, see {0}' -f $outLog
+        Write-WdLog ('ERROR ' + $msg)
+        Add-WdFailure $msg
     }
     Get-ChildItem -LiteralPath $ProjectDir -Filter 'watchdog-run-*.out' |
         Sort-Object LastWriteTime -Descending | Select-Object -Skip 5 | Remove-Item -Force
@@ -185,11 +245,21 @@ try {
         exit 0
     }
 
+    # Brake: if the last N attempts all failed while the service is still down,
+    # do not restart again. Blind retries are what deleted the token and pushed
+    # the account into OTP/throttling. Re-enable by deleting the state file.
+    $state = Get-WdState
+    if ($state.failCount -ge $MaxConsecutiveFail -and -not (Test-PortListen $NotifyPort)) {
+        Write-WdLog ('GIVE UP held: failCount={0} >= {1}, notify down since {2}. Manual fix required, delete {3} to re-enable.' -f $state.failCount, $MaxConsecutiveFail, $state.lastFailAt, $StatePath)
+        exit 0
+    }
+
     # WMI sometimes hides the CommandLine of a freshly started python.exe.
     # If the notify port answers, the bridge is up regardless of the process
     # list, so never start a second copy on top of it.
     if ($procs.Count -eq 0 -and (Test-PortListen $NotifyPort)) {
         Write-WdLog ("OK (notify port {0} listening; process list not visible yet)" -f $NotifyPort)
+        Clear-WdFailure
         exit 0
     }
 
@@ -222,7 +292,11 @@ try {
             $nowUnix = [int64]([datetimeoffset]::UtcNow.ToUnixTimeSeconds())
             if (-not $lastKill -or ($nowUnix - $lastKill) -gt 3600) {
                 $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-                Set-Content -LiteralPath $StatePath -Value ("last999kill={0}" -f $nowUnix) -Encoding UTF8
+                # Merge instead of overwrite: the state file also carries the
+                # consecutive-failure counter used by the brake above.
+                $st = Get-WdState
+                $st.last999kill = $nowUnix
+                Save-WdState $st
                 Write-WdLog ("main.py wedged by code 999 ({0}/{1} lines in 10 min) -> killed pid={2}, restarting" -f $health.rate999, $health.lines, $ids)
                 Start-Sleep -Seconds 2
                 Start-Main
@@ -231,6 +305,7 @@ try {
             Write-WdLog ("WARN code 999 storm ({0}/{1} lines) but restart is cooling down" -f $health.rate999, $health.lines)
         }
 
+        Clear-WdFailure
         Write-WdLog ("OK pid={0} notify={1} music={2}" -f $ids, $up, (Test-PortListen $MusicPort))
         exit 0
     }

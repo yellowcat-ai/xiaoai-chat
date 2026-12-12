@@ -9,7 +9,10 @@ from miservice.miaccount import UA_MINA
 
 logger = logging.getLogger(__name__)
 
-OTP_FILE = os.path.join(os.path.dirname(__file__), ".otp_code")
+_PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+OTP_FILE = os.path.join(_PROJECT_DIR, ".otp_code")
+TOKEN_PATH = os.path.join(_PROJECT_DIR, ".mi.token")
+TOKEN_AUTO_BAK = TOKEN_PATH + ".auto-bak"
 
 CONVERSATION_API = (
     "https://userprofile.mina.mi.com/device_profile/v2/conversation"
@@ -33,6 +36,41 @@ async def file_otp_callback(otp_method: str) -> str:
 
 _login_lock = asyncio.Lock()
 _last_relogin = 0.0
+
+
+def _snapshot_token() -> str:
+    """登录前把 token 落盘备份。
+
+    miservice 的 MiAccount.login() 在失败时会无参调用 save_token()，
+    而 MiTokenStore.save_token(None) 会直接删掉 .mi.token。一次网络抖动
+    就能把唯一凭证清空，之后只能走 OTP（2026-12-12 全天不可用就是这个
+    链路：151 次失败登录把 token 删光）。
+    """
+    try:
+        if os.path.isfile(TOKEN_PATH):
+            with open(TOKEN_PATH, "r") as f:
+                content = f.read()
+            if content.strip():
+                with open(TOKEN_AUTO_BAK, "w") as f:
+                    f.write(content)
+                return content
+    except Exception as e:
+        logger.warning(f"token 备份失败: {e}")
+    return ""
+
+
+def _restore_token(snapshot: str):
+    """登录失败后，用登录前的备份覆盖被 miservice 删掉的 token。"""
+    if not snapshot:
+        return
+    try:
+        if not os.path.isfile(TOKEN_PATH):
+            with open(TOKEN_PATH, "w") as f:
+                f.write(snapshot)
+            os.chmod(TOKEN_PATH, 0o600)
+            logger.warning("登录失败，token 已从备份恢复（防止凭证被清空）")
+    except Exception as e:
+        logger.warning(f"token 恢复失败: {e}")
 
 # 小米接口返回 code=999 表示限流/繁忙，全局退避，避免越打越限
 _busy_until = 0.0
@@ -239,7 +277,9 @@ class XiaoAiSpeaker:
 async def create_speakers() -> list[XiaoAiSpeaker]:
     import config
 
-    account = MiAccount(None, config.MI_USER, config.MI_PASS, otp_callback=file_otp_callback)
+    snapshot = _snapshot_token()
+    account = MiAccount(None, config.MI_USER, config.MI_PASS,
+                        token_store=TOKEN_PATH, otp_callback=file_otp_callback)
 
     if account.token_store:
         saved_token = await account.token_store.load_token()
@@ -249,6 +289,7 @@ async def create_speakers() -> list[XiaoAiSpeaker]:
 
     ok = await account.login("micoapi")
     if not ok:
+        _restore_token(snapshot)
         raise RuntimeError(f"小米账号登录失败: {account._login_error}")
 
     if account.token_store and account.token:
