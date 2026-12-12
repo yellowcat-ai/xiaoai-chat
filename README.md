@@ -28,7 +28,7 @@
 ### 1. 克隆项目
 
 ```bash
-git clone https://github.com/wuyoucheng/xiaoai-chat.git
+git clone https://github.com/yellowcat-ai/xiaoai-chat.git
 cd xiaoai-chat
 ```
 
