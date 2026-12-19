@@ -107,12 +107,58 @@ _BRACKETS = re.compile(r"[（(\[【].*?[）)\]】]")
 _VERSION_HINTS = (
     "伴奏", "伴唱", "翻唱", "cover", "live", "演唱会", "片段", "铃声", "dj", "remix",
     "纯音乐", "钢琴", "吉他", "口琴", "童声", "女声版", "男声版", "加速", "降调", "慢速",
-    "见面会", "现场版", "音乐节", "音乐会", "现场", "巡演",
+    "见面会", "现场版", "音乐节", "音乐会", "现场", "巡演", "巡回",
+    "烟嗓", "女版", "男版", "合唱版", "清唱", "纯享", "戏腔", "器乐", "演奏", "改编",
+    "翻自", "串烧", "热歌", "demo",
 )
 
 
 def _norm(text: str) -> str:
     return "".join(ch for ch in text.lower() if not ch.isspace())
+
+
+def _wants_variant(keyword: str) -> bool:
+    """点歌词里自己点名要现场/伴奏/翻唱等版本"""
+    low = (keyword or "").lower()
+    return any(hint in low for hint in _VERSION_HINTS)
+
+
+def _has_variant_hint(name: str) -> bool:
+    low = (name or "").lower()
+    return any(hint in low for hint in _VERSION_HINTS)
+
+
+def is_variant(name: str, keyword: str = "") -> bool:
+    """标题是不是 Live/现场/伴奏/翻唱之类的变体；用户点名要这种版本时不算"""
+    if _wants_variant(keyword):
+        return False
+    return _has_variant_hint(name)
+
+
+def _variant_rank(song: dict, keyword: str) -> int:
+    """版本档位：默认 0=正曲、1=变体；用户点名要变体时反过来"""
+    variant = _has_variant_hint(song.get("name", ""))
+    if _wants_variant(keyword):
+        return 0 if variant else 1
+    return 1 if variant else 0
+
+
+def _title_rank(song: dict, keyword: str) -> int:
+    """标题档位：去掉括号里的说明后与关键词一致为 0（主题曲标注、Live 标注都算），否则为 1"""
+    name = song.get("name", "")
+    plain = _norm(_BRACKETS.sub("", name))
+    kw = _norm(keyword)
+    if plain == kw or _norm(name) == kw:
+        return 0
+    return 1
+
+
+def _artist_rank(song: dict, prefer_artist: str) -> int:
+    """歌手档位：有可信歌手时，该歌手的版本为 0，其余为 1；没有可信歌手时全为 0"""
+    preferred = _artist_tokens(prefer_artist) if prefer_artist else set()
+    if not preferred:
+        return 0
+    return 0 if preferred & _artist_tokens(song.get("artist", "")) else 1
 
 
 def _artist_votes(songs: list[dict]) -> dict[str, int]:
@@ -147,7 +193,7 @@ def _score(song: dict, keyword: str, votes: dict[str, int] | None = None,
 
     if _BRACKETS.search(name):
         score -= 10
-    if any(hint in name.lower() for hint in _VERSION_HINTS):
+    if _has_variant_hint(name) and not _wants_variant(keyword):
         score -= 30
 
     try:
@@ -177,11 +223,11 @@ def _score(song: dict, keyword: str, votes: dict[str, int] | None = None,
 def rank_songs(songs: list[dict], keyword: str, votes: dict[str, int] | None = None,
                prefer_artist: str = "") -> list[dict]:
     """按"像不像原版正曲"排序，同分保持搜索原始顺序；有可信歌手时该歌手的版本优先"""
-    preferred = _artist_tokens(prefer_artist) if prefer_artist else set()
-
     def key(song: dict):
-        matched = bool(preferred & _artist_tokens(song.get("artist", "")))
-        return (0 if matched or not preferred else 1, -_score(song, keyword, votes, prefer_artist))
+        return (_artist_rank(song, prefer_artist),
+                _variant_rank(song, keyword),
+                _title_rank(song, keyword),
+                -_score(song, keyword, votes, prefer_artist))
 
     return sorted(songs, key=key)
 
@@ -363,27 +409,32 @@ async def _song_playable(session: aiohttp.ClientSession, song: dict) -> bool:
     return True
 
 
-async def _check_group(songs: list[dict]) -> tuple[tuple[str, str, str, bool] | None, tuple[str, str, str, bool] | None]:
-    """检查一组歌曲，返回 (首选 MP3 候选, 任意可播候选)"""
+async def _check_group(songs: list[dict], keyword: str = "",
+                       prefer_artist: str = "") -> list[tuple[tuple[int, int, int, int], tuple[str, str, str, bool]]]:
+    """探测一批候选，按档位挑出可播的命中
+
+    档位 = (歌手档位, 版本档位, 标题档位, 格式档位)：越小越优先——
+    先点名歌手，再看是不是正曲（非 Live/现场/伴奏等变体），再看标题是否就是这首，
+    最后才看 MP3 还是 FLAC。同档按传入顺序取第一首可播的，每档只发一次 inspect。
+    """
     async with aiohttp.ClientSession() as session:
         results = await asyncio.gather(*[check_song_available(session, s) for s in songs], return_exceptions=True)
 
-        usable = []
+        buckets: dict[tuple[int, int, int, int], list[tuple[dict, tuple[str, str, str, bool]]]] = {}
         for song, result in zip(songs, results):
             if isinstance(result, Exception) or result is None:
                 continue
-            usable.append((song, result))
-        # MP3 优先，再按原来的候选顺序
-        usable.sort(key=lambda item: not item[1][3])
+            rank = (_artist_rank(song, prefer_artist), _variant_rank(song, keyword),
+                    _title_rank(song, keyword), 0 if result[3] else 1)
+            buckets.setdefault(rank, []).append((song, result))
 
-        # 先只确认 MP3 候选，避免为整条兜底链都多发 inspect 请求
-        for song, result in usable:
-            if result[3] and await _song_playable(session, song):
-                return result, None
-        for song, result in usable:
-            if not result[3] and await _song_playable(session, song):
-                return None, result
-        return None, None
+        hits = []
+        for rank in sorted(buckets):
+            for song, result in buckets[rank]:
+                if await _song_playable(session, song):
+                    hits.append((rank, result))
+                    break
+        return hits
 
 
 def _artist_list(song: dict) -> list[str]:
@@ -404,7 +455,7 @@ def _pool_confident(songs: list[dict], keyword: str, prefer_artist: str = "") ->
     name = top.get("name", "")
     if _norm(name) != _norm(keyword) or _BRACKETS.search(name):
         return False
-    if any(hint in name.lower() for hint in _VERSION_HINTS):
+    if _has_variant_hint(name):
         return False
     try:
         if 0 < int(top.get("duration", 0)) < 180:
@@ -453,7 +504,6 @@ async def search_and_play(keyword: str, source: str = "netease",
 
     try:
         pending = {task for _, task in tasks}
-        early_fallback = None
         early_checked = False
         while pending and loop.time() < hard_deadline:
             if loop.time() >= deadline:
@@ -472,11 +522,13 @@ async def search_and_play(keyword: str, source: str = "netease",
                                      prefer_artist)
             if not early:
                 continue
-            mp3_hit, early_fallback = await _check_group(early[:3])
-            if mp3_hit:
-                url, name, src_name, _ = mp3_hit
-                logger.info(f"提前命中 MP3 歌曲: {name} (源: {src_name})")
-                return url, name
+            # 提前命中只认最优档（点名歌手 + 正曲 + 标题就是这首 + MP3）；正曲只有 FLAC
+            # 或只有变体 MP3 时不抢跑，等 4 秒收齐全部源后走下面的完整比较
+            for rank, result in await _check_group(early[:3], keyword, prefer_artist):
+                if rank == (0, 0, 0, 0):
+                    url, name, src_name, _ = result
+                    logger.info(f"提前命中 MP3 歌曲: {name} (源: {src_name})")
+                    return url, name
     finally:
         for _, task in tasks:
             if not task.done():
@@ -489,16 +541,14 @@ async def search_and_play(keyword: str, source: str = "netease",
     # 跨源汇总后统一打分：原唱在多个源反复出现，分数自然更高
     pool = [song for songs in results.values() for song in songs]
     votes = _artist_votes(pool)
-    preferred = _artist_tokens(prefer_artist) if prefer_artist else set()
     candidates = []
     for src in sources:
         for song in results.get(src, []):
             candidates.append((-_score(song, keyword, votes, prefer_artist), sources.index(src), song))
 
     def sort_key(item):
-        _, src_idx, song = item
-        matched = bool(preferred & _artist_tokens(song.get("artist", "")))
-        return (0 if matched or not preferred else 1, item[0], src_idx)
+        score, src_idx, song = item
+        return (_artist_rank(song, prefer_artist), _variant_rank(song, keyword), score, src_idx)
 
     candidates.sort(key=sort_key)
 
@@ -509,20 +559,35 @@ async def search_and_play(keyword: str, source: str = "netease",
 
     logger.info(f"候选 {len(candidates)} 首，最优: {candidates[0][2].get('name')} - {candidates[0][2].get('artist')}")
 
-    fallback = early_fallback  # 非 MP3 的可播候选，最后兜底
+    # 每个档位记下第一首可播的；全部批扫完后取档位最小的
+    best: dict[tuple[int, int, int, int], tuple[str, str, str, bool]] = {}
+
+    def meta_rank(song: dict) -> tuple[int, int, int]:
+        return (_artist_rank(song, prefer_artist), _variant_rank(song, keyword),
+                _title_rank(song, keyword))
+
     for start in range(0, len(candidates), 8):
         batch = [item[2] for item in candidates[start:start + 8]]
-        mp3_hit, group_fallback = await _check_group(batch)
-        if mp3_hit:
-            url, name, source_name, _ = mp3_hit
+        for rank, result in await _check_group(batch, keyword, prefer_artist):
+            best.setdefault(rank, result)
+        if (0, 0, 0, 0) in best:
+            url, name, source_name, _ = best[(0, 0, 0, 0)]
             logger.info(f"找到可用 MP3 歌曲: {name} (源: {source_name})")
             return url, name
-        if group_fallback and fallback is None:
-            fallback = group_fallback
+        # 后面的候选最好也只能到这个档位（按 MP3 乐观估计）；比不过已有结果就不必再探了
+        rest = candidates[start + 8:]
+        if best and rest and min(best) < (*min(meta_rank(item[2]) for item in rest), 0):
+            break
 
-    if fallback:
-        url, name, source_name, _ = fallback
-        logger.warning(f"只找到非 MP3 版本，将转码后分段播放: {name} (源: {source_name})")
+    if best:
+        rank = min(best)
+        url, name, source_name, _ = best[rank]
+        if rank[1] == 1:
+            logger.warning(f"没有正曲版本，退而使用变体版本: {name} (源: {source_name})")
+        elif rank[3] == 1:
+            logger.warning(f"只找到非 MP3 版本，将转码后分段播放: {name} (源: {source_name})")
+        else:
+            logger.warning(f"没有标题完全一致的版本，使用近似结果: {name} (源: {source_name})")
         return url, name
 
     logger.warning(f"所有源都未找到可用歌曲: {keyword}")

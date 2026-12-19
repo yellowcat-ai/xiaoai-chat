@@ -13,7 +13,7 @@ import config
 from xiaoai import create_speakers, XiaoAiSpeaker
 from llm_client import chat
 from tts_engine import generate_tts, get_silence_url, wait_fetch
-from music_search import search_and_play, search_artist_tracks, prefer_mp3_url, switch_source, source_of_url
+from music_search import search_and_play, search_artist_tracks, prefer_mp3_url, switch_source, source_of_url, is_variant
 import notify_server
 from segmented_push import (
     fetch_audio,
@@ -803,6 +803,10 @@ async def _resolve_tracks(keyword: str, artist_intent: bool = False) -> tuple[li
 
     # 歌单诉求别命中单曲缓存，否则“来点周杰伦”会只剩上次缓存的那一首
     cached = None if artist_intent else song_cache.lookup(keyword)
+    if cached and is_variant(cached["name"], keyword):
+        # 以前误缓存过现场版/Live 等变体，用户没点名要变体时不能直接拿来放
+        logger.info(f"缓存里是变体版本（{cached['name']}），忽略并重新搜索")
+        cached = None
     if cached:
         name = f"{cached['name']} - {cached['artist']}" if cached["artist"] else cached["name"]
         logger.info(f"缓存命中：{name}，跳过搜索")
